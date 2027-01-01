@@ -43,7 +43,7 @@ internal fun List<Track>.bestMatchingFor(
     // over a closer-duration candidate whose title does not, as long as both stay within the window.
     return candidates
         .sortedWith(
-            compareBy<Track> { if (identitySimilarity(it, trackName, artistName) >= MIN_IDENTITY_SIMILARITY) 0 else 1 }
+            compareBy<Track> { if (it.identitySimilarity(trackName, artistName) >= MIN_IDENTITY_SIMILARITY) 0 else 1 }
                 .thenBy { abs(it.duration.toInt() - duration) }
                 .thenByDescending { it.syncedLyrics != null },
         )
