@@ -86,6 +86,15 @@ interface FavoritesDao {
     @Query("SELECT * FROM local_favorites WHERE accountScope = :accountScope ORDER BY addedAtEpochMs DESC LIMIT 200")
     suspend fun getFavorites(accountScope: String): List<LocalFavoriteEntity>
 
+    // Membership probe used by isFavorite(): must NOT go through the LIMIT 200 listing above,
+    // otherwise favorites beyond the most-recent 200 read as "not favorite" (dead star icon) and
+    // toggleFavorite() would insert a duplicate row for a track that is already favorited.
+    @Query("SELECT COUNT(*) FROM local_favorites WHERE trackId = :trackId AND accountScope = :accountScope")
+    suspend fun isFavorite(
+        trackId: String,
+        accountScope: String,
+    ): Int
+
     @Query("DELETE FROM local_favorites WHERE accountScope = :accountScope")
     suspend fun clearAccountScope(accountScope: String)
 }

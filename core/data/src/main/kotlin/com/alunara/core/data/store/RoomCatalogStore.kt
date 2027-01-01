@@ -31,7 +31,7 @@ class RoomCatalogStore(
     override suspend fun isFavorite(
         trackId: String,
         scope: AccountScope,
-    ): Boolean = favoritesDao.getFavorites(scope.storageKey).any { it.trackId == trackId }
+    ): Boolean = favoritesDao.isFavorite(trackId = trackId, accountScope = scope.storageKey) > 0
 
     override suspend fun toggleFavorite(
         track: Track,

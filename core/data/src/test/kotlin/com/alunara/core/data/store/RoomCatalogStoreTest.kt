@@ -15,6 +15,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoomCatalogStoreTest {
+    /** Mirrors the `LIMIT 200` in FavoritesDao.getFavorites() so the fake cannot silently diverge. */
+    private companion object {
+        const val FAVORITES_LISTING_LIMIT = 200
+    }
+
     private class FakeFavoritesDao : FavoritesDao {
         val entries = mutableListOf<LocalFavoriteEntity>()
 
@@ -34,6 +39,12 @@ class RoomCatalogStoreTest {
             entries
                 .filter { it.accountScope == accountScope }
                 .sortedByDescending { it.addedAtEpochMs }
+                .take(FAVORITES_LISTING_LIMIT)
+
+        override suspend fun isFavorite(
+            trackId: String,
+            accountScope: String,
+        ): Int = entries.count { it.trackId == trackId && it.accountScope == accountScope }
 
         override suspend fun clearAccountScope(accountScope: String) {
             entries.removeIf { it.accountScope == accountScope }
@@ -107,6 +118,29 @@ class RoomCatalogStoreTest {
             assertEquals(1, store.getRecentHistory(AccountScope.Guest).size)
             assertTrue(store.getFavorites(AccountScope.Account("user1")).isEmpty())
             assertTrue(store.getRecentHistory(AccountScope.Account("user1")).isEmpty())
+        }
+
+    @Test
+    fun isFavorite_stillTrueBeyondTheRecent200ListingLimit() =
+        runBlocking {
+            // Regression: the bounded getFavorites() listing (LIMIT 200) must not decide membership.
+            // Favorites older than the most-recent 200 used to read as "not favorite" (dead star)
+            // and toggleFavorite() would insert a duplicate row for an already-favorited track.
+            var now = 1L
+            val dao = FakeFavoritesDao()
+            val store = RoomCatalogStore(dao, FakeHistoryDao(), nowEpochMs = { now++ })
+            val oldest = Track(id = "oldest", title = "Oldest Favorite")
+            assertTrue(store.toggleFavorite(oldest, AccountScope.Guest))
+            for (i in 1..200) {
+                store.toggleFavorite(Track(id = "t-$i", title = "Track $i"), AccountScope.Guest)
+            }
+
+            assertEquals(200, store.getFavorites(AccountScope.Guest).size)
+            assertTrue(store.isFavorite("oldest", AccountScope.Guest))
+
+            // Toggling the off-listing favorite must REMOVE it, not add a duplicate.
+            assertFalse(store.toggleFavorite(oldest, AccountScope.Guest))
+            assertEquals(0, dao.isFavorite(trackId = "oldest", accountScope = AccountScope.Guest.storageKey))
         }
 
     @Test
