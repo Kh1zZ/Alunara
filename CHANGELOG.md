@@ -2,6 +2,26 @@
 
 Seluruh perubahan penting pada **Alunara** dicatat di berkas ini secara inkremental sesuai ketentuan `AGENTS.md` (entri versi terdahulu tidak pernah dihapus).
 
+## [0.2.6] - 2027-01-02
+
+### Fixed
+- **Wrong-song lyrics could be selected and romanized flawlessly**: all three lyrics providers and the archive adapter now rank candidates by title/artist identity combined with duration instead of duration alone. LRCLIB and KuGou matching windows were tightened from +/-8s and +/-60s to +/-5s, the adapter's line-count bonus was capped (80 to 20), and `repairWordBoundaries` vocabulary is now restricted to documents that pass the same identity check, so tokens from a different recording can no longer splice karaoke word spans.
+- **Romanized lyrics decoupled from the wrong script**: auto-Pinyin is no longer emitted for Chinese lyrics or for Japanese documents whose lines are kanji-only. Han-only documents are marked non-romanizable instead of silently receiving Mandarin readings, and the ICU-absent fallback returns the text unconverted rather than fabricating Japanese readings for Chinese lyrics.
+- **Half-width kana and full-width Latin normalization**: half-width katakana (`U+FF66` to `U+FF9D`, common in older and KuGou LRC files) is normalized to full-width before script detection, including combining half-width dakuten/handakuten voicing marks, and full-width Latin is folded to ASCII so mixed-width lines render consistently.
+- **Karaoke token splitting cut mid-syllable**: multi-span tokens are now split on mora boundaries derived from the romanizer's segmentation instead of by character ratio, so word-sync highlights no longer break words such as `ka|keru` into `kak|eru`.
+- **Kanji numeral composition**: standalone numeral-tail tokens (for example the `man` suffix in `ichiman`) now produce their composed reading instead of returning null, while unknown kanji remain unconverted to honor the no-fabricated-readings rule.
+- **Favorite membership beyond the 200-entry listing**: `isFavorite()` resolved membership through the bounded favorites listing, so favorites older than the most-recent 200 read as "not favorite" (dead star icon) and toggling inserted a duplicate row. Membership is now resolved with a dedicated `COUNT` probe, with a regression test that mirrors the SQL `LIMIT`.
+
+### Performance
+- **Remote companion server moved off the main thread**: LAN interface enumeration, `ServerSocket.bind`, and preference lookups no longer run during startup/foreground. Start/stop are lock-guarded and idempotent, and the server is now opt-in by default (the existing Settings toggle still enables it and previously stored values are respected).
+- **Recomposition scoping**: `PlaybackSessionUiState` and `SyncNotice` are annotated `@Immutable`, so session emissions no longer force full recomposition of the app body.
+- **Faster authenticated restore**: the stored profile is emitted as authenticated before network verification completes, with the corrective `Expired`/logout path preserved on verification failure.
+- **Bounded favorites query**: favorites are loaded with a `LIMIT 200` ceiling to avoid unbounded loads on 1 GB TV hardware.
+
+### Verification
+- Local debug gate passes: `:core:domain:test` 49/49, `:core:music:test` 17/17, `:core:lyrics:test` 17/17, `:core:data:testDebugUnitTest` 10/10, `:app:testDebugUnitTest` 55/55, `:app:lintDebug` clean: 148 unit tests, 0 failures.
+- Release APKs are built and published exclusively by GitHub Actions.
+
 ## [0.2.5] - 2026-11-24
 
 ### Fixed
