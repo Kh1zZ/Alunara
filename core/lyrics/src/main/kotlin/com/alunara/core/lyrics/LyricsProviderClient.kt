@@ -4,7 +4,7 @@ import com.alunara.core.domain.model.LyricsProviderId
 import com.alunara.core.domain.model.Track
 import moe.rukamori.archivetune.kugou.KuGou
 import moe.rukamori.archivetune.lrclib.LrcLib
-import moe.rukamori.archivetune.simpmusic.LyricsData
+import moe.rukamori.archivetune.simpmusic.models.LyricsData
 import moe.rukamori.archivetune.simpmusic.SimpMusicLyrics
 
 interface LyricsProviderClient {

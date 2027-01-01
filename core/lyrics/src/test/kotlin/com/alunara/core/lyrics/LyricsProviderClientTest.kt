@@ -2,7 +2,7 @@ package com.alunara.core.lyrics
 
 import com.alunara.core.domain.model.ArtistRef
 import com.alunara.core.domain.model.Track
-import moe.rukamori.archivetune.simpmusic.LyricsData
+import moe.rukamori.archivetune.simpmusic.models.LyricsData
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
