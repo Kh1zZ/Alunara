@@ -37,6 +37,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -60,12 +61,17 @@ enum class SyncNoticeKind {
     SYNC_FAILED,
 }
 
+// PF2: annotated immutable so any emission does not invalidate the whole composed UI tree.
+@Immutable
 data class SyncNotice(
     val id: Long,
     val kind: SyncNoticeKind,
     val detail: String? = null,
 )
 
+// PF2: annotated immutable so emissions skip full recomposition of the app body at the root
+// collector (Compose otherwise treats List/Set-valued data classes as unstable).
+@Immutable
 data class PlaybackSessionUiState(
     val queueState: QueueState = QueueState(),
     val status: PlaybackStatus = PlaybackStatus.IDLE,
@@ -292,7 +298,32 @@ class PlaybackSessionManager(
             val item = normalized.currentItem
 
             val storedSession = withContext(ioDispatcher) { runCatching { accountSessionStore.loadSession() }.getOrNull() }
-            var resolvedAuth: AuthSessionState = AuthSessionState.Guest
+
+            // PF4: emit the persisted queue (and, when a session exists, the stored profile as an
+            // optimistic Authenticated state) BEFORE the network verification, so the UI never sits
+            // on Guest while verifyAccountSession and the library fetch round-trip. Verification
+            // keeps running and corrects the state afterwards (AUTH_INVALID downgrade unchanged).
+            val restoredAuth =
+                if (storedSession != null) {
+                    AuthSessionState.Authenticated(storedSession.first)
+                } else {
+                    AuthSessionState.Guest
+                }
+            val syncOffsetMs = item?.track?.id?.let { id -> playbackPreferences.getLyricsSyncOffsetMs(id) } ?: 0L
+            mutablePositionMs.value = normalized.positionMs
+            mutableUiState.update {
+                it.copy(
+                    queueState = normalized,
+                    status = if (item != null) PlaybackStatus.PAUSED else PlaybackStatus.IDLE,
+                    positionMs = normalized.positionMs,
+                    durationMs = (item?.track?.durationSeconds ?: 0) * 1000L,
+                    lyricsSyncOffsetMs = syncOffsetMs,
+                    errorMessage = null,
+                    authSession = restoredAuth,
+                )
+            }
+
+            var resolvedAuth: AuthSessionState = restoredAuth
             var librarySnapshot = AccountLibrarySnapshot()
 
             if (storedSession != null) {
@@ -322,16 +353,10 @@ class PlaybackSessionManager(
             val history = withContext(ioDispatcher) { runCatching { catalogStore.getRecentHistory(scopeKey) }.getOrDefault(emptyList()) }
             val mergedFavoriteIds = (favorites.map { it.id } + librarySnapshot.likedTracks.map { it.id }).toSet()
 
-            val syncOffsetMs = item?.track?.id?.let { id -> playbackPreferences.getLyricsSyncOffsetMs(id) } ?: 0L
-            mutablePositionMs.value = normalized.positionMs
+            // Corrective emission: only auth/library fields, so queue/status/position that may have
+            // advanced since the optimistic emission are never clobbered.
             mutableUiState.update {
                 it.copy(
-                    queueState = normalized,
-                    status = if (item != null) PlaybackStatus.PAUSED else PlaybackStatus.IDLE,
-                    positionMs = normalized.positionMs,
-                    durationMs = (item?.track?.durationSeconds ?: 0) * 1000L,
-                    lyricsSyncOffsetMs = syncOffsetMs,
-                    errorMessage = null,
                     authSession = resolvedAuth,
                     favorites = favorites,
                     favoriteIds = mergedFavoriteIds,

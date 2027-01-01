@@ -80,7 +80,10 @@ interface FavoritesDao {
         accountScope: String,
     )
 
-    @Query("SELECT * FROM local_favorites WHERE accountScope = :accountScope ORDER BY addedAtEpochMs DESC")
+    // PF7: bounded like the history query pattern (ResourceBudgetPolicy.DEFAULT_HISTORY_LIMIT = 200).
+    // Unbounded favorites loads on 1 GB TV hardware stall restore/startup; the 200 most-recent
+    // entries cover both the favorites screen and the merged favorite-id set.
+    @Query("SELECT * FROM local_favorites WHERE accountScope = :accountScope ORDER BY addedAtEpochMs DESC LIMIT 200")
     suspend fun getFavorites(accountScope: String): List<LocalFavoriteEntity>
 
     @Query("DELETE FROM local_favorites WHERE accountScope = :accountScope")

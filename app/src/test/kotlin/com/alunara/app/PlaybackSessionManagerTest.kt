@@ -28,6 +28,7 @@ import com.alunara.core.domain.model.SyncedLyricLine
 import com.alunara.core.domain.model.Track
 import com.alunara.core.domain.policy.AudioQualityPreset
 import com.alunara.core.domain.policy.FailureCategory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -258,8 +259,14 @@ class PlaybackSessionManagerTest {
             return super.fetchRadioQueue(seedTrackId, playlistId, params)
         }
 
-        override suspend fun verifyAccountSession(credentials: AccountCredentials): Result<AccountProfile> =
-            Result.success(AccountProfile(accountId = "acc-1", name = "Alunara User"))
+        var verifyAccountSessionCalls = 0
+        var verifyGate: CompletableDeferred<Result<AccountProfile>>? = null
+
+        override suspend fun verifyAccountSession(credentials: AccountCredentials): Result<AccountProfile> {
+            verifyAccountSessionCalls++
+            val gate = verifyGate
+            return gate?.await() ?: Result.success(AccountProfile(accountId = "acc-1", name = "Alunara User"))
+        }
 
         override fun clearAccountSession() {
             accountClearedCount++
@@ -1089,5 +1096,87 @@ class PlaybackSessionManagerTest {
             )
             manager.clearQueue()
             advanceUntilIdle()
+        }
+
+    @Test
+    fun restorePersistedQueue_emitsStoredProfileAsAuthenticatedBeforeNetworkVerify() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val sessionStore = FakeAccountSessionStore()
+            sessionStore.current =
+                AccountProfile(accountId = "acc-1", name = "Alunara User") to AccountCredentials(cookie = "SAPISID=xyz")
+            val music = FakeMusicEngine()
+            // Hold the network verification open so the pre-verify emission is observable
+            val verifyGate = CompletableDeferred<Result<AccountProfile>>()
+            music.verifyGate = verifyGate
+
+            val manager =
+                PlaybackSessionManager(
+                    musicEngine = music,
+                    lyricsEngine = emptyLyricsEngine,
+                    queueStore = memoryQueueStore,
+                    playerController = FakePlayerControl(),
+                    catalogStore = FakeCatalogStore(),
+                    accountSessionStore = sessionStore,
+                    ioDispatcher = dispatcher,
+                    mainDispatcher = dispatcher,
+                )
+
+            manager.restorePersistedQueue()
+            runCurrent()
+
+            // Optimistic emission: stored profile is Authenticated while verification is still
+            // in flight (no verify result has landed yet)
+            assertTrue(manager.uiState.value.authSession is AuthSessionState.Authenticated)
+            assertTrue(verifyGate.isActive)
+
+            verifyGate.complete(Result.success(AccountProfile(accountId = "acc-verified", name = "Verified User")))
+            advanceUntilIdle()
+
+            // Verification corrects the profile afterwards
+            val auth = manager.uiState.value.authSession
+            assertTrue(auth is AuthSessionState.Authenticated)
+            assertEquals("acc-verified", (auth as AuthSessionState.Authenticated).profile.accountId)
+            assertEquals(1, music.verifyAccountSessionCalls)
+        }
+
+    @Test
+    fun restorePersistedQueue_verificationFailure_downgradesOptimisticAuthToExpiredAndClearsSession() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val sessionStore = FakeAccountSessionStore()
+            sessionStore.current =
+                AccountProfile(accountId = "acc-1", name = "Alunara User") to AccountCredentials(cookie = "SAPISID=stale")
+            val music = FakeMusicEngine()
+            music.verifyGate = CompletableDeferred(Result.failure(IllegalStateException("Session expired")))
+
+            val manager =
+                PlaybackSessionManager(
+                    musicEngine = music,
+                    lyricsEngine = emptyLyricsEngine,
+                    queueStore = memoryQueueStore,
+                    playerController = FakePlayerControl(),
+                    catalogStore = FakeCatalogStore(),
+                    accountSessionStore = sessionStore,
+                    ioDispatcher = dispatcher,
+                    mainDispatcher = dispatcher,
+                )
+
+            manager.restorePersistedQueue()
+            runCurrent()
+
+            // Optimistic emission first...
+            assertTrue(manager.uiState.value.authSession is AuthSessionState.Authenticated)
+
+            advanceUntilIdle()
+
+            // ...then corrective AUTH_INVALID-style downgrade with existing logout semantics
+            val auth = manager.uiState.value.authSession
+            assertTrue(auth is AuthSessionState.Expired)
+            assertEquals("acc-1", (auth as AuthSessionState.Expired).previousAccountId)
+            assertEquals(1, sessionStore.clearedCount)
+            assertEquals(1, music.accountClearedCount)
+            // Guest-scope catalog is loaded after downgrade
+            assertTrue(manager.uiState.value.favorites.isEmpty())
         }
 }

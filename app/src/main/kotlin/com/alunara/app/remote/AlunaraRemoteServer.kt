@@ -18,6 +18,7 @@ import com.alunara.core.domain.model.SearchResults
 import com.alunara.core.domain.model.Track
 import com.alunara.core.domain.policy.AudioQualityPreset
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -118,10 +119,11 @@ private data class ParsedRemoteRequest(
 class AlunaraRemoteServer(
     private val scope: CoroutineScope,
     private val prefsStore: RemotePreferencesStore,
-    private val sessionManager: PlaybackSessionManager,
+    sessionManagerProvider: () -> PlaybackSessionManager,
     private val musicEngine: MusicEngine,
     private val volumeController: TvVolumeController,
     initialLanguage: AppLanguage = AppLanguage.INDONESIAN,
+    startDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     @Volatile
     var language: AppLanguage = initialLanguage
@@ -132,7 +134,32 @@ class AlunaraRemoteServer(
     @Volatile
     var onNavigateDestination: ((String) -> Unit)? = null
 
-    private val mutableStatus = MutableStateFlow(RemoteServerStatus(enabled = prefsStore.isRemoteEnabled()))
+    /**
+     * PF1: the playback chain (Room database, catalog stores, lyrics cache) is only built when the
+     * first remote request actually needs it, so a disabled remote never pays for it.
+     */
+    private val sessionManager: PlaybackSessionManager by lazy(sessionManagerProvider)
+
+    private val startDispatcher: CoroutineDispatcher = startDispatcher
+
+    private val startStopLock = Any()
+
+    // PF1: credentials are loaded lazily on a background path; constructing the server performs
+    // zero SharedPreferences reads or first-run writes on the caller thread.
+    private val credentialsLock = Any()
+
+    @Volatile
+    private var credentialsLoaded: Boolean = false
+
+    @Volatile
+    private var activePairPin: Int = 0
+
+    @Volatile
+    private var sessionToken: String = ""
+
+    // PF1: start disabled until the first background sync reads prefs, so construction on the main
+    // thread never touches SharedPreferences.
+    private val mutableStatus = MutableStateFlow(RemoteServerStatus(enabled = false))
     val status: StateFlow<RemoteServerStatus> = mutableStatus.asStateFlow()
 
     @Volatile
@@ -140,12 +167,6 @@ class AlunaraRemoteServer(
 
     @Volatile
     private var acceptJob: Job? = null
-
-    @Volatile
-    private var activePairPin: Int = prefsStore.getOrCreatePairPin()
-
-    @Volatile
-    private var sessionToken: String = prefsStore.getOrCreateSessionToken()
 
     private val failedPairAttempts = AtomicInteger(0)
 
@@ -155,11 +176,14 @@ class AlunaraRemoteServer(
     private var cachedGenres: List<GenreSection> = emptyList()
 
     fun syncWithPrefs() {
-        if (prefsStore.isRemoteEnabled()) {
-            start()
-        } else {
-            stop()
-            mutableStatus.value = RemoteServerStatus(enabled = false, running = false)
+        // PF1: prefs reads, LAN enumeration and socket bind must stay off the main thread.
+        scope.launch(startDispatcher) {
+            if (prefsStore.isRemoteEnabled()) {
+                start()
+            } else {
+                stop()
+                mutableStatus.value = RemoteServerStatus(enabled = false, running = false)
+            }
         }
     }
 
@@ -170,92 +194,119 @@ class AlunaraRemoteServer(
 
     fun regenerateCode() {
         val (freshPin, freshToken) = prefsStore.regenerateCredentials()
-        activePairPin = freshPin
-        sessionToken = freshToken
+        synchronized(credentialsLock) {
+            activePairPin = freshPin
+            sessionToken = freshToken
+            credentialsLoaded = true
+        }
         failedPairAttempts.set(0)
-        if (prefsStore.isRemoteEnabled()) {
-            val socket = serverSocket
-            if (socket != null && !socket.isClosed) {
-                val lanIp = socket.inetAddress?.hostAddress ?: detectLanIpv4Address()
-                publishRunningStatus(lanIp, socket.localPort)
-            } else {
-                start()
+        // Publish the unlocked state immediately so the pairing UI is not waiting on the IO hop.
+        updateLockStatus()
+        scope.launch(startDispatcher) {
+            if (prefsStore.isRemoteEnabled()) {
+                val socket = serverSocket
+                if (socket != null && !socket.isClosed) {
+                    val lanIp = socket.inetAddress?.hostAddress ?: detectLanIpv4Address()
+                    publishRunningStatus(lanIp, socket.localPort)
+                } else {
+                    start()
+                }
             }
         }
     }
 
-    fun start(): Boolean {
-        if (!prefsStore.isRemoteEnabled()) {
-            mutableStatus.value = RemoteServerStatus(enabled = false, running = false)
-            return false
-        }
-        val existing = serverSocket
-        if (existing != null && !existing.isClosed) {
-            return true
-        }
-        val lanIp = detectLanIpv4Address()
-        if (lanIp == null) {
-            mutableStatus.value = RemoteServerStatus(enabled = true, running = false, lanIp = null)
-            return false
-        }
-        val bindAddr = runCatching { InetAddress.getByName(lanIp) }.getOrNull() ?: return false
-        val socket =
-            runCatching {
-                ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(bindAddr, DEFAULT_REMOTE_PORT))
-                }
-            }.getOrNull()
-                ?: runCatching {
+    /**
+     * Binds the LAN server. NetworkInterface enumeration, DNS resolution and ServerSocket bind are
+     * blocking: callers must invoke this from [startDispatcher] (syncWithPrefs/regenerateCode
+     * already do). Idempotent: a second call while running is a no-op that returns true.
+     */
+    fun start(): Boolean =
+        synchronized(startStopLock) {
+            if (!prefsStore.isRemoteEnabled()) {
+                mutableStatus.value = RemoteServerStatus(enabled = false, running = false)
+                return false
+            }
+            ensureCredentialsLoaded()
+            val existing = serverSocket
+            if (existing != null && !existing.isClosed) {
+                return true
+            }
+            val lanIp = detectLanIpv4Address()
+            if (lanIp == null) {
+                mutableStatus.value = RemoteServerStatus(enabled = true, running = false, lanIp = null)
+                return false
+            }
+            val bindAddr = runCatching { InetAddress.getByName(lanIp) }.getOrNull() ?: return false
+            val socket =
+                runCatching {
                     ServerSocket().apply {
                         reuseAddress = true
-                        bind(InetSocketAddress(bindAddr, 0))
+                        bind(InetSocketAddress(bindAddr, DEFAULT_REMOTE_PORT))
                     }
                 }.getOrNull()
-        if (socket == null) {
-            mutableStatus.value = RemoteServerStatus(enabled = true, running = false, lanIp = lanIp)
-            return false
-        }
-        serverSocket = socket
-        publishRunningStatus(lanIp, socket.localPort)
-
-        acceptJob =
-            scope.launch(Dispatchers.IO) {
-                try {
-                    while (isActive && !socket.isClosed) {
-                        val client =
-                            try {
-                                socket.accept()
-                            } catch (_: Throwable) {
-                                break
-                            }
-                        launch(Dispatchers.IO) {
-                            handleClient(client)
+                    ?: runCatching {
+                        ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(bindAddr, 0))
                         }
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                }
+                    }.getOrNull()
+            if (socket == null) {
+                mutableStatus.value = RemoteServerStatus(enabled = true, running = false, lanIp = lanIp)
+                return false
             }
-        return true
-    }
+            serverSocket = socket
+            publishRunningStatus(lanIp, socket.localPort)
+
+            acceptJob =
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        while (isActive && !socket.isClosed) {
+                            val client =
+                                try {
+                                    socket.accept()
+                                } catch (_: Throwable) {
+                                    break
+                                }
+                            launch(Dispatchers.IO) {
+                                handleClient(client)
+                            }
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    }
+                }
+            true
+        }
 
     fun stop() {
-        acceptJob?.cancel()
-        acceptJob = null
-        runCatching { serverSocket?.close() }
-        serverSocket = null
-        mutableStatus.value =
-            mutableStatus.value.copy(
-                enabled = prefsStore.isRemoteEnabled(),
-                running = false,
-            )
+        synchronized(startStopLock) {
+            acceptJob?.cancel()
+            acceptJob = null
+            runCatching { serverSocket?.close() }
+            serverSocket = null
+            mutableStatus.value =
+                mutableStatus.value.copy(
+                    enabled = prefsStore.isRemoteEnabled(),
+                    running = false,
+                )
+        }
+    }
+
+    private fun ensureCredentialsLoaded() {
+        if (credentialsLoaded) return
+        synchronized(credentialsLock) {
+            if (credentialsLoaded) return
+            activePairPin = prefsStore.getOrCreatePairPin()
+            sessionToken = prefsStore.getOrCreateSessionToken()
+            credentialsLoaded = true
+        }
     }
 
     private fun publishRunningStatus(
         lanIp: String?,
         resolvedPort: Int,
     ) {
+        ensureCredentialsLoaded()
         val rawPin = activePairPin
         val encoded = lanIp?.let { encodePairingCode(it, resolvedPort, rawPin) }
         val normalizedPin =
@@ -284,6 +335,7 @@ class AlunaraRemoteServer(
     }
 
     internal fun isAuthorizedToken(candidate: String?): Boolean {
+        ensureCredentialsLoaded()
         if (candidate.isNullOrEmpty()) return false
         val expectedBytes = sessionToken.toByteArray(StandardCharsets.UTF_8)
         val actualBytes = candidate.toByteArray(StandardCharsets.UTF_8)
@@ -291,6 +343,7 @@ class AlunaraRemoteServer(
     }
 
     internal fun verifyPairPinAttempt(rawPin: String): Boolean {
+        ensureCredentialsLoaded()
         if (failedPairAttempts.get() >= MAX_FAILED_PAIR_ATTEMPTS) {
             updateLockStatus()
             return false

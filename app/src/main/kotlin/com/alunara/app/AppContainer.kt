@@ -135,7 +135,9 @@ class AppContainer(
         AlunaraRemoteServer(
             scope = ProcessLifecycleOwner.get().lifecycleScope,
             prefsStore = remotePrefsStore,
-            sessionManager = playbackSessionManager,
+            // PF1: defer the playback chain (Room DB, catalog/lyrics stores) until a remote request
+            // actually needs it, so a disabled remote never builds it as a side effect.
+            sessionManagerProvider = { playbackSessionManager },
             musicEngine = musicEngine,
             volumeController = AndroidTvVolumeController(appContext),
         )

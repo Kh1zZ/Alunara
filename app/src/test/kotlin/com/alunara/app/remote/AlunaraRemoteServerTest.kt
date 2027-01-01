@@ -20,6 +20,7 @@ import com.alunara.core.domain.model.QueueItem
 import com.alunara.core.domain.model.QueueState
 import com.alunara.core.domain.model.SearchResults
 import com.alunara.core.domain.model.Track
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +43,7 @@ class AlunaraRemoteServerTest {
     private fun createServer(
         scope: CoroutineScope,
         prefs: InMemoryRemotePreferencesStore = InMemoryRemotePreferencesStore(initialPin = 345, initialToken = "tok-remote-test-1234"),
+        startDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
     ): AlunaraRemoteServer {
         val dummyMusic =
             object : MusicEngine {
@@ -87,10 +89,11 @@ class AlunaraRemoteServerTest {
         return AlunaraRemoteServer(
             scope = scope,
             prefsStore = prefs,
-            sessionManager = sessionManager,
+            sessionManagerProvider = { sessionManager },
             musicEngine = dummyMusic,
             volumeController = StubVolumeController(),
             initialLanguage = AppLanguage.INDONESIAN,
+            startDispatcher = startDispatcher,
         )
     }
 
@@ -144,6 +147,57 @@ class AlunaraRemoteServerTest {
         assertFalse(AlunaraRemoteServer.isPrivateIpv4("172.32.0.1"))
         assertFalse(AlunaraRemoteServer.isPrivateIpv4("0.0.0.0"))
         assertFalse(AlunaraRemoteServer.isPrivateIpv4(null))
+    }
+
+    @Test
+    fun remotePreferences_defaultToDisabled_remoteIsOptIn() {
+        assertFalse(InMemoryRemotePreferencesStore().isRemoteEnabled())
+    }
+
+    @Test
+    fun syncWithPrefs_withDisabledStore_keepsServerStoppedAndDisabled() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val prefs =
+                InMemoryRemotePreferencesStore(initialEnabled = false, initialPin = 7, initialToken = "tok-disabled-1234567")
+            val server = createServer(scope, prefs)
+
+            // Foreground sync must not start the server when remote is disabled (opt-in default)
+            server.syncWithPrefs()
+            assertFalse(server.status.value.enabled)
+            assertFalse(server.status.value.running)
+
+            // Repeated foreground syncs stay stopped (idempotent)
+            server.syncWithPrefs()
+            assertFalse(server.status.value.enabled)
+            assertFalse(server.status.value.running)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun setEnabled_false_stopsEnabledServerAndKeepsItDisabledAcrossSyncs() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val prefs =
+                InMemoryRemotePreferencesStore(initialEnabled = true, initialPin = 9, initialToken = "tok-toggle-1234567")
+            val server = createServer(scope, prefs)
+
+            server.syncWithPrefs()
+            assertTrue(server.status.value.enabled)
+
+            server.setEnabled(false)
+            assertFalse(server.status.value.enabled)
+            assertFalse(server.status.value.running)
+
+            // Further foreground syncs must not revive the server while disabled
+            server.syncWithPrefs()
+            assertFalse(server.status.value.enabled)
+            assertFalse(server.status.value.running)
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

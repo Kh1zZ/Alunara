@@ -17,7 +17,9 @@ interface RemotePreferencesStore {
 }
 
 class InMemoryRemotePreferencesStore(
-    initialEnabled: Boolean = true,
+    // PF1: remote is opt-in; the in-memory default mirrors the production SharedPreferences default
+    // so unit tests exercise the same disabled-by-default behavior.
+    initialEnabled: Boolean = false,
     initialPin: Int = generatePin(),
     initialToken: String = generateToken(),
 ) : RemotePreferencesStore {
@@ -68,7 +70,7 @@ class SharedPreferencesRemotePreferencesStore(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Synchronized
-    override fun isRemoteEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, true)
+    override fun isRemoteEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, DEFAULT_REMOTE_ENABLED)
 
     @Synchronized
     override fun setRemoteEnabled(enabled: Boolean) {
@@ -110,5 +112,8 @@ class SharedPreferencesRemotePreferencesStore(
         private const val KEY_ENABLED = "remote_enabled"
         private const val KEY_PAIR_PIN = "remote_pair_pin"
         private const val KEY_SESSION_TOKEN = "remote_session_token"
+
+        /** PF1: remote control is opt-in; users who already enabled it keep their stored value. */
+        const val DEFAULT_REMOTE_ENABLED = false
     }
 }
