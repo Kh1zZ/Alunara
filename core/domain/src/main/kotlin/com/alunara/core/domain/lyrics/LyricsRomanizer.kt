@@ -1059,7 +1059,8 @@ object LyricsRomanizer {
             kanjiNumberKatakana(surface, allowEmpty = false)
         } else {
             val headKana = kanjiNumberKatakana(surface.substring(0, manIndex), allowEmpty = true) ?: return null
-            val tailKana = kanjiNumberKatakana(surface.substring(manIndex + 1), allowEmpty = false) ?: return null
+            // The part after 万 is optional (一万, 十万二千); an empty tail is valid.
+            val tailKana = kanjiNumberKatakana(surface.substring(manIndex + 1), allowEmpty = true) ?: return null
             // A bare 万 reads マン; 一万 keeps its イチ prefix (イチマン).
             if (headKana.isEmpty()) "マン$tailKana" else "${headKana}マン$tailKana"
         }
