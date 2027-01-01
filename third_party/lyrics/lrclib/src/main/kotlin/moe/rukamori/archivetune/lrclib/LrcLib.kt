@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import moe.rukamori.archivetune.lrclib.models.Track
 import moe.rukamori.archivetune.lrclib.models.bestMatchingFor
+import moe.rukamori.archivetune.lrclib.models.calculateSimilarity
 import kotlin.math.abs
 
 object LrcLib {
@@ -73,10 +74,8 @@ object LrcLib {
         val tracks = queryLyrics(artist, title, album)
 
         val lyrics =
-            when {
-                duration == -1 -> tracks.bestMatchingFor(duration, title, artist)?.preferredLyrics()
-                else -> tracks.bestMatchingFor(duration)?.preferredLyrics()
-            } ?: throw IllegalStateException("Lyrics unavailable")
+            tracks.bestMatchingFor(duration, title, artist)?.preferredLyrics()
+                ?: throw IllegalStateException("Lyrics unavailable")
 
         lyrics
     }
@@ -100,8 +99,8 @@ object LrcLib {
                         if (track.syncedLyrics.isUsableLyrics()) score += 1.0
                         if (track.plainLyrics.isUsableLyrics()) score += 0.25
 
-                        val titleSimilarity = calculateStringSimilarity(title, track.trackName)
-                        val artistSimilarity = calculateStringSimilarity(artist, track.artistName)
+                        val titleSimilarity = calculateSimilarity(title.trim().lowercase(), track.trackName.trim().lowercase())
+                        val artistSimilarity = calculateSimilarity(artist.trim().lowercase(), track.artistName.trim().lowercase())
                         score + (titleSimilarity + artistSimilarity) / 2.0
                     }
                 }
@@ -137,55 +136,6 @@ object LrcLib {
     private fun Track.preferredLyrics(): String? = syncedLyrics.takeIf { it.isUsableLyrics() } ?: plainLyrics.takeIf { it.isUsableLyrics() }
 
     private fun String?.isUsableLyrics(): Boolean = !isNullOrBlank()
-
-    private fun calculateStringSimilarity(
-        str1: String,
-        str2: String,
-    ): Double {
-        val s1 = str1.trim().lowercase()
-        val s2 = str2.trim().lowercase()
-
-        if (s1 == s2) return 1.0
-        if (s1.isEmpty() || s2.isEmpty()) return 0.0
-
-        return when {
-            s1.contains(s2) || s2.contains(s1) -> {
-                0.8
-            }
-
-            else -> {
-                val maxLength = maxOf(s1.length, s2.length)
-                val distance = levenshteinDistance(s1, s2)
-                1.0 - (distance.toDouble() / maxLength)
-            }
-        }
-    }
-
-    private fun levenshteinDistance(
-        str1: String,
-        str2: String,
-    ): Int {
-        val len1 = str1.length
-        val len2 = str2.length
-        val matrix = Array(len1 + 1) { IntArray(len2 + 1) }
-
-        for (i in 0..len1) matrix[i][0] = i
-        for (j in 0..len2) matrix[0][j] = j
-
-        for (i in 1..len1) {
-            for (j in 1..len2) {
-                val cost = if (str1[i - 1] == str2[j - 1]) 0 else 1
-                matrix[i][j] =
-                    minOf(
-                        matrix[i - 1][j] + 1,
-                        matrix[i][j - 1] + 1,
-                        matrix[i - 1][j - 1] + cost,
-                    )
-            }
-        }
-
-        return matrix[len1][len2]
-    }
 
     suspend fun lyrics(
         artist: String,

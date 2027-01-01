@@ -3,6 +3,7 @@ package com.alunara.core.lyrics
 import com.alunara.core.domain.model.ArtistRef
 import com.alunara.core.domain.model.LyricsDocument
 import com.alunara.core.domain.model.LyricsProviderId
+import com.alunara.core.domain.model.SyncedLyricLine
 import com.alunara.core.domain.model.Track
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
@@ -290,4 +291,84 @@ class ArchiveTuneLyricsAdapterTest {
             assertEquals("夜に駆ける", doc.lines.single().text)
             assertEquals(listOf("夜", "に", "駆", "け", "る"), doc.lines.single().words.map { it.text })
         }
+
+    @Test
+    fun fetchLyrics_longerWrongSongDocumentDoesNotOutscoreIdentityMatchingDocument() =
+        runTest {
+            val active = AtomicInteger(0)
+            val maxObserved = AtomicInteger(0)
+            val wrongSongLines =
+                (0..11).joinToString("\n") { index ->
+                    val second = 5 + index * 13
+                    val minute = second / 60
+                    "[%02d:%02d.00]Unrelated words about a different story".format(minute, second % 60)
+                }
+            val adapter =
+                ArchiveTuneLyricsAdapter(
+                    providers =
+                        listOf(
+                            FakeProvider(LyricsProviderId.SIMPMUSIC, 10L, active, maxObserved) {
+                                // Longer document for a different song, still within duration tolerance.
+                                Result.success(wrongSongLines)
+                            },
+                            FakeProvider(LyricsProviderId.LRCLIB, 10L, active, maxObserved) {
+                                Result.success("[00:04.00]Sample song begins to shine\n[00:06.00]More words follow here")
+                            },
+                        ),
+                )
+            val doc = adapter.fetchLyrics(sampleTrack) as LyricsDocument.Synced
+            assertEquals(LyricsProviderId.LRCLIB, doc.provider)
+            assertEquals("Sample song begins to shine", doc.lines.first().text)
+        }
+
+    @Test
+    fun extractCleanReferenceTexts_excludesVocabularyFromDocumentsFailingIdentityCheck() {
+        val adapter = ArchiveTuneLyricsAdapter(providers = emptyList())
+        val correctDoc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.LRCLIB,
+                lines =
+                    listOf(
+                        SyncedLyricLine(4_000, "Sample song begins to shine"),
+                        SyncedLyricLine(6_000, "Bright and clear tonight"),
+                    ),
+            )
+        val wrongDoc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.KUGOU,
+                lines =
+                    listOf(
+                        SyncedLyricLine(4_000, "Dancing shadows cross the floor"),
+                        SyncedLyricLine(6_000, "Whisper secrets evermore"),
+                    ),
+            )
+
+        val refs = adapter.extractCleanReferenceTexts(listOf(wrongDoc, correctDoc), sampleTrack)
+
+        assertTrue("Expected identity-matching document to contribute vocabulary", refs.contains("Sample song begins to shine"))
+        assertTrue(
+            "Expected identity-failing document to be excluded from repair vocabulary",
+            refs.none { it.contains("Dancing shadows") },
+        )
+    }
+
+    @Test
+    fun extractCleanReferenceTexts_keepsAllDocumentsWhenNoDocumentMatchesTrackIdentity() {
+        val adapter = ArchiveTuneLyricsAdapter(providers = emptyList())
+        val firstDoc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.SIMPMUSIC,
+                lines = listOf(SyncedLyricLine(4_000, "Some other lyric line here")),
+            )
+        val secondDoc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.KUGOU,
+                lines = listOf(SyncedLyricLine(4_000, "Another neutral lyric line here")),
+            )
+
+        val refs = adapter.extractCleanReferenceTexts(listOf(firstDoc, secondDoc), sampleTrack)
+
+        assertTrue(refs.contains("Some other lyric line here"))
+        assertTrue(refs.contains("Another neutral lyric line here"))
+    }
 }

@@ -6,6 +6,7 @@
  */
 package moe.rukamori.archivetune.kugou.models
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -23,6 +24,10 @@ data class SearchSongResponse(
         data class Info(
             val duration: Int,
             val hash: String,
+            @SerialName("songname")
+            val songName: String? = null,
+            @SerialName("singername")
+            val singerName: String? = null,
         )
     }
 }

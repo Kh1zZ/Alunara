@@ -117,13 +117,46 @@ object KuGou {
         keyword: Keyword,
         duration: Int,
     ): SearchLyricsResponse.Candidate? {
-        searchSongs(keyword).data.info.forEach { song ->
-            if (duration == -1 || abs(song.duration - duration) <= DURATION_TOLERANCE) { // if duration == -1, we don't care duration
-                val candidate = searchLyricsByHash(song.hash).candidates.firstOrNull()
-                if (candidate != null) return candidate
-            }
+        for (song in rankLyricSongs(searchSongs(keyword).data.info, keyword, duration)) {
+            val candidate = searchLyricsByHash(song.hash).candidates.firstOrNull()
+            if (candidate != null) return candidate
         }
         return searchLyricsByKeyword(keyword, duration).candidates.firstOrNull()
+    }
+
+    /**
+     * Orders song candidates so that identity (title/artist similarity against the search keyword)
+     * dominates the duration delta, instead of blindly trusting the first hit inside the duration
+     * tolerance. Songs without parsable names degrade to pure duration ordering.
+     */
+    internal fun rankLyricSongs(
+        songs: List<SearchSongResponse.Data.Info>,
+        keyword: Keyword,
+        duration: Int,
+    ): List<SearchSongResponse.Data.Info> =
+        songs
+            .filter { duration == -1 || abs(it.duration - duration) <= DURATION_TOLERANCE } // if duration == -1, we don't care duration
+            .sortedWith(
+                compareBy<SearchSongResponse.Data.Info> { song ->
+                    if (identitySimilarity(song, keyword) >= MIN_IDENTITY_SIMILARITY) 0 else 1
+                }.thenBy { abs(it.duration - duration.coerceAtLeast(0)) },
+            )
+
+    private fun identitySimilarity(
+        song: SearchSongResponse.Data.Info,
+        keyword: Keyword,
+    ): Double {
+        var total = 0.0
+        var parts = 0
+        if (!song.songName.isNullOrBlank()) {
+            total += calculateSimilarity(keyword.title.trim().lowercase(), song.songName.trim().lowercase())
+            parts++
+        }
+        if (!song.singerName.isNullOrBlank()) {
+            total += calculateSimilarity(keyword.artist.trim().lowercase(), song.singerName.trim().lowercase())
+            parts++
+        }
+        return if (parts == 0) 0.0 else total / parts
     }
 
     suspend fun searchSongs(keyword: Keyword) =
@@ -235,5 +268,52 @@ object KuGou {
     private val ACCEPTED_REGEX = "\\[(\\d\\d):(\\d\\d)\\.(\\d{2,3})\\].*".toRegex()
     private val BANNED_REGEX = ".+].+[:：].+".toRegex()
 
-    private const val DURATION_TOLERANCE = 8
+    private const val DURATION_TOLERANCE = 5
+    private const val MIN_IDENTITY_SIMILARITY = 0.5
+
+    private fun calculateSimilarity(
+        str1: String,
+        str2: String,
+    ): Double {
+        if (str1 == str2) return 1.0
+        if (str1.isEmpty() || str2.isEmpty()) return 0.0
+
+        val containsScore =
+            when {
+                str1.contains(str2) || str2.contains(str1) -> 0.8
+                else -> 0.0
+            }
+
+        val maxLength = maxOf(str1.length, str2.length)
+        val distance = levenshteinDistance(str1, str2)
+        val distanceScore = 1.0 - (distance.toDouble() / maxLength)
+
+        return maxOf(containsScore, distanceScore)
+    }
+
+    private fun levenshteinDistance(
+        str1: String,
+        str2: String,
+    ): Int {
+        val len1 = str1.length
+        val len2 = str2.length
+        val matrix = Array(len1 + 1) { IntArray(len2 + 1) }
+
+        for (i in 0..len1) matrix[i][0] = i
+        for (j in 0..len2) matrix[0][j] = j
+
+        for (i in 1..len1) {
+            for (j in 1..len2) {
+                val cost = if (str1[i - 1] == str2[j - 1]) 0 else 1
+                matrix[i][j] =
+                    minOf(
+                        matrix[i - 1][j] + 1, // deletion
+                        matrix[i][j - 1] + 1, // insertion
+                        matrix[i - 1][j - 1] + cost, // substitution
+                    )
+            }
+        }
+
+        return matrix[len1][len2]
+    }
 }

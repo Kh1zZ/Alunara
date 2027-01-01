@@ -9,6 +9,9 @@ package moe.rukamori.archivetune.lrclib.models
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
 
+private const val MAX_DURATION_MATCH_WINDOW_SECONDS = 5
+private const val MIN_IDENTITY_SIMILARITY = 0.5
+
 @Serializable
 data class Track(
     val id: Int,
@@ -18,17 +21,6 @@ data class Track(
     val plainLyrics: String?,
     val syncedLyrics: String?,
 )
-
-internal fun List<Track>.bestMatchingFor(duration: Int): Track? {
-    if (isEmpty()) return null
-
-    if (duration == -1) {
-        return firstOrNull { it.syncedLyrics != null } ?: firstOrNull()
-    }
-
-    return minByOrNull { abs(it.duration.toInt() - duration) }
-        ?.takeIf { abs(it.duration.toInt() - duration) <= 2 }
-}
 
 internal fun List<Track>.bestMatchingFor(
     duration: Int,
@@ -44,8 +36,36 @@ internal fun List<Track>.bestMatchingFor(
         return firstOrNull { it.syncedLyrics != null } ?: firstOrNull()
     }
 
-    return minByOrNull { abs(it.duration.toInt() - duration) }
-        ?.takeIf { abs(it.duration.toInt() - duration) <= 2 }
+    val candidates = filter { abs(it.duration.toInt() - duration) <= MAX_DURATION_MATCH_WINDOW_SECONDS }
+    if (candidates.isEmpty()) return null
+
+    // Identity (title/artist) dominates the duration delta: a candidate whose title matches wins
+    // over a closer-duration candidate whose title does not, as long as both stay within the window.
+    return candidates
+        .sortedWith(
+            compareBy<Track> { if (identitySimilarity(it, trackName, artistName) >= MIN_IDENTITY_SIMILARITY) 0 else 1 }
+                .thenBy { abs(it.duration.toInt() - duration) }
+                .thenByDescending { it.syncedLyrics != null },
+        )
+        .first()
+}
+
+private fun Track.identitySimilarity(
+    trackName: String?,
+    artistName: String?,
+): Double {
+    var total = 0.0
+    var parts = 0
+    if (!trackName.isNullOrBlank()) {
+        total += calculateSimilarity(trackName.trim().lowercase(), this.trackName.trim().lowercase())
+        parts++
+    }
+    if (!artistName.isNullOrBlank()) {
+        total += calculateSimilarity(artistName.trim().lowercase(), this.artistName.trim().lowercase())
+        parts++
+    }
+    // Without any identity hint, treat every candidate as equally plausible so duration decides.
+    return if (parts == 0) 1.0 else total / parts
 }
 
 private fun List<Track>.findBestMatch(
@@ -91,7 +111,7 @@ private fun List<Track>.findBestMatch(
     }
 }
 
-private fun calculateSimilarity(
+internal fun calculateSimilarity(
     str1: String,
     str2: String,
 ): Double {

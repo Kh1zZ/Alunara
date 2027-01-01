@@ -54,7 +54,12 @@ class ArchiveTuneLyricsAdapter(
             ) {
                 val refProvider = providers.firstOrNull { it.id == LyricsProviderId.LRCLIB }
                 val refDocs = if (refProvider != null) listOf(fetchSingleProvider(refProvider, track)) else emptyList()
-                val refTexts = extractCleanReferenceTexts(refDocs, track)
+                val refTexts =
+                    extractCleanReferenceTexts(
+                        refDocs,
+                        track,
+                        extraIdentityAnchor = documentIdentityScore(primaryDoc, track),
+                    )
                 return LrcParser.repairWordBoundaries(primaryDoc, refTexts)
             }
             return primaryDoc
@@ -176,22 +181,49 @@ class ArchiveTuneLyricsAdapter(
         }
     }
 
-    private fun extractCleanReferenceTexts(
+    /**
+     * Collects reference texts for word-boundary repair. Only documents whose content passes the
+     * same identity check used for selection may contribute vocabulary: when at least one fetched
+     * document positively references the track title/artist (including the repaired document itself
+     * via [extraIdentityAnchor]), neutral or mismatched documents are excluded so lyrics of a
+     * different song cannot pollute the repair vocabulary. When no document matches, all fall back
+     * to contributing so repair availability is unchanged.
+     */
+    internal fun extractCleanReferenceTexts(
         docs: List<LyricsDocument>,
         track: Track,
-    ): List<String> =
-        docs.flatMap { doc ->
-            when (doc) {
-                is LyricsDocument.Synced ->
-                    if (!isDurationMismatched(doc, track) && !LrcParser.isSyllableFragmented(doc)) {
-                        doc.lines.map { it.text }
-                    } else {
-                        emptyList()
-                    }
-                is LyricsDocument.Plain -> doc.text.lines()
-                is LyricsDocument.Unavailable -> emptyList()
-            }
+        extraIdentityAnchor: Int = 0,
+    ): List<String> {
+        val identityScores = docs.map { doc -> doc to documentIdentityScore(doc, track) }
+        val anchor = maxOf(extraIdentityAnchor, identityScores.maxOfOrNull { it.second } ?: 0)
+        return identityScores.flatMap { (doc, identityScore) ->
+            val referenceTexts =
+                when (doc) {
+                    is LyricsDocument.Synced ->
+                        if (!isDurationMismatched(doc, track) && !LrcParser.isSyllableFragmented(doc)) {
+                            doc.lines.map { it.text }
+                        } else {
+                            emptyList()
+                        }
+                    is LyricsDocument.Plain -> doc.text.lines()
+                    is LyricsDocument.Unavailable -> emptyList()
+                }
+            val identityEligible = identityScore > 0 || anchor == 0
+            if (identityEligible) referenceTexts else emptyList()
         }
+    }
+
+    private fun documentIdentityScore(
+        doc: LyricsDocument,
+        track: Track,
+    ): Int =
+        when (doc) {
+            is LyricsDocument.Synced -> lyricsContentIdentityScore(linesText(doc), track.title, track.primaryArtistName)
+            is LyricsDocument.Plain -> lyricsContentIdentityScore(doc.text, track.title, track.primaryArtistName)
+            is LyricsDocument.Unavailable -> 0
+        }
+
+    private fun linesText(doc: LyricsDocument.Synced): String = doc.lines.joinToString(separator = "\n") { it.text }
 
     private fun selectBestDocument(
         candidates: List<LyricsDocument>,
@@ -224,12 +256,17 @@ class ArchiveTuneLyricsAdapter(
                             !doc.isWordSynced && !LrcParser.isSyllableFragmented(doc) -> 300
                             else -> 200
                         }
-                    val lineBonus = doc.lines.size.coerceAtMost(80)
+                    // Capped low so document length can never outweigh identity evidence.
+                    val lineBonus = doc.lines.size.coerceAtMost(LINE_COUNT_BONUS_CAP)
                     val reliabilityBonus = (providerScores[doc.provider] ?: 0) * 2
-                    base + lineBonus + reliabilityBonus
+                    val identityBonus = lyricsContentIdentityScore(linesText(doc), track.title, track.primaryArtistName)
+                    base + lineBonus + reliabilityBonus + identityBonus
                 }
             }
-            is LyricsDocument.Plain -> 100 + doc.text.lines().count { it.isNotBlank() }.coerceAtMost(40)
+            is LyricsDocument.Plain ->
+                100 +
+                    doc.text.lines().count { it.isNotBlank() }.coerceAtMost(LINE_COUNT_BONUS_CAP) +
+                    lyricsContentIdentityScore(doc.text, track.title, track.primaryArtistName)
             is LyricsDocument.Unavailable -> 0
         }
 
@@ -255,6 +292,7 @@ class ArchiveTuneLyricsAdapter(
 
     companion object {
         const val DEFAULT_HEDGE_DELAY_MS: Long = 280L
-        private const val DURATION_TOLERANCE_SECONDS = 60L
+        private const val DURATION_TOLERANCE_SECONDS = 5L
+        private const val LINE_COUNT_BONUS_CAP = 20
     }
 }
