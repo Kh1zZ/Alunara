@@ -1148,7 +1148,10 @@ class PlaybackSessionManagerTest {
             sessionStore.current =
                 AccountProfile(accountId = "acc-1", name = "Alunara User") to AccountCredentials(cookie = "SAPISID=stale")
             val music = FakeMusicEngine()
-            music.verifyGate = CompletableDeferred(Result.failure(IllegalStateException("Session expired")))
+            // Hold the network verification open so the optimistic emission is observable before
+            // the failure lands (same gating pattern as the sibling optimistic-emission test)
+            val verifyGate = CompletableDeferred<Result<AccountProfile>>()
+            music.verifyGate = verifyGate
 
             val manager =
                 PlaybackSessionManager(
@@ -1167,7 +1170,9 @@ class PlaybackSessionManagerTest {
 
             // Optimistic emission first...
             assertTrue(manager.uiState.value.authSession is AuthSessionState.Authenticated)
+            assertTrue(verifyGate.isActive)
 
+            verifyGate.complete(Result.failure(IllegalStateException("Session expired")))
             advanceUntilIdle()
 
             // ...then corrective AUTH_INVALID-style downgrade with existing logout semantics
