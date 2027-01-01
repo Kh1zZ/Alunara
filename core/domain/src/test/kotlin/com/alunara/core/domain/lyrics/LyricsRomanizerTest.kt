@@ -179,4 +179,157 @@ class LyricsRomanizerTest {
         assertFalse("line2=$line2Roman", line2Roman.contains("  "))
         assertEquals(line2Roman, synced.lines[2].words.joinToString("") { it.romanizedText.orEmpty() })
     }
+
+    @Test
+    fun attachRomanization_kanjiOnlyLineInJapaneseDocument_usesKuromojiReadingsNotPinyin() {
+        val doc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.SIMPMUSIC,
+                lines =
+                    listOf(
+                        SyncedLyricLine(startTimeMs = 1_000L, text = "夜に駆ける"),
+                        SyncedLyricLine(startTimeMs = 4_000L, text = "東京"),
+                    ),
+            )
+
+        val summary = LyricsRomanizer.attachRomanization(doc)
+        val synced = summary.document as LyricsDocument.Synced
+
+        assertEquals("yoru ni kakeru", synced.lines[0].romanizedText)
+        // Pure-kanji line in a document that has kana elsewhere must read via Kuromoji
+        // (トウキョウ → "toukyou"), never via the Mandarin Any-Latin pinyin path.
+        assertEquals("toukyou", synced.lines[1].romanizedText)
+        val joined = synced.lines.map { it.romanizedText.orEmpty() }.joinToString(" ")
+        assertFalse("joined=$joined", joined.contains("dong"))
+    }
+
+    @Test
+    fun romanize_hanOnlyMandarinText_isLeftUnconvertedWithoutPinyinOrFabricatedReadings() {
+        val result = LyricsRomanizer.romanize("我爱你")
+
+        assertFalse(result.hasRomanization)
+        assertEquals(LyricScript.CHINESE, result.script)
+        assertEquals("我爱你", result.text)
+        assertEquals(0, result.unsupportedKanjiChars)
+    }
+
+    @Test
+    fun attachRomanization_hanOnlyMandarinDocument_reportsNoRomanizableLines() {
+        val syncedDoc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.SIMPMUSIC,
+                lines =
+                    listOf(
+                        SyncedLyricLine(startTimeMs = 1_000L, text = "我爱你"),
+                        SyncedLyricLine(startTimeMs = 4_000L, text = "月亮代表我的心"),
+                    ),
+            )
+        val syncedSummary = LyricsRomanizer.attachRomanization(syncedDoc)
+        val synced = syncedSummary.document as LyricsDocument.Synced
+        assertFalse(syncedSummary.hasRomanizableLines)
+        assertFalse(syncedSummary.hasUnsupportedKanji)
+        assertNull(synced.lines[0].romanizedText)
+        assertNull(synced.lines[1].romanizedText)
+
+        val plainDoc = LyricsDocument.Plain(provider = LyricsProviderId.KUGOU, text = "我爱你\n月亮代表我的心")
+        val plainSummary = LyricsRomanizer.attachRomanization(plainDoc)
+        assertFalse(plainSummary.hasRomanizableLines)
+        assertNull((plainSummary.document as LyricsDocument.Plain).romanizedText)
+    }
+
+    @Test
+    fun romanize_halfWidthKana_isDetectedAsJapaneseAndMatchesFullWidthRomaji() {
+        val half = LyricsRomanizer.romanize("ﾊﾞｲﾊﾞｲ")
+        val full = LyricsRomanizer.romanize("バイバイ")
+        assertTrue(half.hasRomanization)
+        assertEquals(LyricScript.JAPANESE, half.script)
+        assertEquals(full.text, half.text)
+        assertEquals("baibai", half.text)
+
+        // Voicing marks must merge into the base kana: ｶﾞ → ガ, ﾊﾟ → パ.
+        assertEquals("gagigu", LyricsRomanizer.romanize("ｶﾞｷﾞｸﾞ").text)
+        assertEquals("papipupepo", LyricsRomanizer.romanize("ﾊﾟﾋﾟﾌﾟﾍﾟﾎﾟ").text)
+        assertEquals(LyricsRomanizer.romanize("キャンバ").text, LyricsRomanizer.romanize("ｷｬﾝﾊﾞ").text)
+    }
+
+    @Test
+    fun romanize_fullWidthLatin_isNormalizedToAsciiPassthrough() {
+        val result = LyricsRomanizer.romanize("ＡＢＣ")
+        assertFalse(result.hasRomanization)
+        assertEquals(LyricScript.NONE, result.script)
+        assertEquals("ABC", result.text)
+    }
+
+    @Test
+    fun attachRomanization_romanizesHalfWidthKanaLineWithFullWidthMap() {
+        val doc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.KUGOU,
+                lines =
+                    listOf(
+                        SyncedLyricLine(startTimeMs = 1_000L, text = "ﾊﾞｲﾊﾞｲ"),
+                    ),
+            )
+
+        val summary = LyricsRomanizer.attachRomanization(doc)
+        val synced = summary.document as LyricsDocument.Synced
+
+        assertEquals("baibai", synced.lines[0].romanizedText)
+    }
+
+    @Test
+    fun attachRomanization_splitsMultiSpanTokenOnMoraBoundariesInsteadOfCharacterRatio() {
+        val doc =
+            LyricsDocument.Synced(
+                provider = LyricsProviderId.SIMPMUSIC,
+                lines =
+                    listOf(
+                        SyncedLyricLine(
+                            startTimeMs = 1_000L,
+                            text = "夜に駆ける",
+                            words =
+                                listOf(
+                                    SyncedLyricWord(1_000L, "夜に駆"),
+                                    SyncedLyricWord(1_500L, "ける"),
+                                ),
+                        ),
+                    ),
+            )
+
+        val summary = LyricsRomanizer.attachRomanization(doc)
+        val synced = summary.document as LyricsDocument.Synced
+
+        assertEquals("yoru ni kakeru", synced.lines[0].romanizedText)
+        assertEquals("yoru ni kakeru", synced.lines[0].words.joinToString("") { it.romanizedText.orEmpty() })
+        // 駆ける ("kakeru") crosses both word spans: the cut must land on the mora boundary
+        // ka|ke|ru ("ka" | "keru"), not on the old character ratio cut kak|eru.
+        assertEquals("yoru ni ka", synced.lines[0].words[0].romanizedText)
+        assertEquals("keru", synced.lines[0].words[1].romanizedText)
+    }
+
+    @Test
+    fun kanjiNumeralReading_composesStandardJapaneseNumberReadingsWithoutFabrication() {
+        assertEquals("センニヒャク", LyricsRomanizer.kanjiNumeralReadingKatakana("千二百"))
+        assertEquals("サンビャク", LyricsRomanizer.kanjiNumeralReadingKatakana("三百"))
+        assertEquals("ロッピャク", LyricsRomanizer.kanjiNumeralReadingKatakana("六百"))
+        assertEquals("ハッピャク", LyricsRomanizer.kanjiNumeralReadingKatakana("八百"))
+        assertEquals("サンゼン", LyricsRomanizer.kanjiNumeralReadingKatakana("三千"))
+        assertEquals("ハッセン", LyricsRomanizer.kanjiNumeralReadingKatakana("八千"))
+        assertEquals("ニセン", LyricsRomanizer.kanjiNumeralReadingKatakana("二千"))
+        assertEquals("イチマン", LyricsRomanizer.kanjiNumeralReadingKatakana("一万"))
+        assertEquals("マン", LyricsRomanizer.kanjiNumeralReadingKatakana("万"))
+        assertEquals("ジュウ", LyricsRomanizer.kanjiNumeralReadingKatakana("十"))
+        assertEquals("ニジュウゴ", LyricsRomanizer.kanjiNumeralReadingKatakana("二十五"))
+        assertEquals("ジュウイチ", LyricsRomanizer.kanjiNumeralReadingKatakana("十一"))
+        assertEquals("ゴ", LyricsRomanizer.kanjiNumeralReadingKatakana("五"))
+
+        // Ambiguous or invalid patterns stay unsupported instead of being fabricated.
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("一十"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("一千"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("一百"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("百千"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("一三"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana("時々"))
+        assertNull(LyricsRomanizer.kanjiNumeralReadingKatakana(""))
+    }
 }

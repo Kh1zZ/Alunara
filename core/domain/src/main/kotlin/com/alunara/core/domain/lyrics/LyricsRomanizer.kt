@@ -7,6 +7,7 @@ import com.atilika.kuromoji.ipadic.Token
 import com.atilika.kuromoji.ipadic.Tokenizer
 import java.lang.ref.WeakReference
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class LyricScript {
@@ -163,6 +164,31 @@ object LyricsRomanizer {
     private val BOUND_SUBSIDIARY_SURFACES =
         setOf("てる", "でる", "てた", "でた", "ちゃう", "じゃう", "とく", "てく", "さ", "み", "げ", "そう")
 
+    // Half-width katakana (U+FF71..U+FF9B) in JIS X 0201 order; U+FF66 ﾦ, U+FF6F ｯ, U+FF70 ｰ,
+    // U+FF9C ﾜ and U+FF9D ﾝ are mapped separately below.
+    private val HALF_WIDTH_KANA_BASE = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロ"
+
+    private val DAKUTEN_MERGE_MAP: Map<Char, Char> =
+        mapOf(
+            'カ' to 'ガ', 'キ' to 'ギ', 'ク' to 'グ', 'ケ' to 'ゲ', 'コ' to 'ゴ',
+            'サ' to 'ザ', 'シ' to 'ジ', 'ス' to 'ズ', 'セ' to 'ゼ', 'ソ' to 'ゾ',
+            'タ' to 'ダ', 'チ' to 'ヂ', 'ツ' to 'ヅ', 'テ' to 'デ', 'ト' to 'ド',
+            'ウ' to 'ヴ', 'ハ' to 'バ', 'ヒ' to 'ビ', 'フ' to 'ブ', 'ヘ' to 'ベ', 'ホ' to 'ボ',
+        )
+
+    private val HANDAKUTEN_MERGE_MAP: Map<Char, Char> =
+        mapOf('ハ' to 'パ', 'ヒ' to 'ピ', 'フ' to 'プ', 'ヘ' to 'ペ', 'ホ' to 'ポ')
+
+    private val NUMERAL_KANJI = setOf('一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万')
+
+    private val NUMERAL_DIGIT_VALUE: Map<Char, Int> =
+        mapOf('一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+
+    private val NUMERAL_DIGIT_KANA: Map<Int, String> =
+        mapOf(1 to "イチ", 2 to "ニ", 3 to "サン", 4 to "ヨン", 5 to "ゴ", 6 to "ロク", 7 to "ナナ", 8 to "ハチ", 9 to "キュウ")
+
+    private val NUMERAL_UNIT_RANK: Map<Char, Int> = mapOf('十' to 1, '百' to 2, '千' to 3)
+
     private val EXCLUDED_OTHER_SCRIPTS =
         setOf(
             Character.UnicodeScript.LATIN,
@@ -239,7 +265,7 @@ object LyricsRomanizer {
         }
         return when (doc) {
             is LyricsDocument.Synced -> {
-                val docHasJapaneseKana = doc.lines.any { looksJapanese(it.text) }
+                val docHasJapaneseKana = doc.lines.any { looksJapanese(normalizeJapaneseWidth(it.text)) }
                 var totalConverted = 0
                 var totalKanji = 0
                 var totalCjk = 0
@@ -252,7 +278,8 @@ object LyricsRomanizer {
                         val effectiveRoman = line.romanizedText ?: res.text.takeIf { res.hasRomanization }
                         val updatedWords =
                             if (effectiveRoman != null && line.words.isNotEmpty()) {
-                                val lineIsJapanese = docHasJapaneseKana || looksJapanese(line.text)
+                                val lineIsJapanese =
+                                    docHasJapaneseKana || looksJapanese(normalizeJapaneseWidth(line.text))
                                 romanizeWordsInContext(
                                     words = line.words,
                                     tokenizerProvider = batchProvider,
@@ -274,7 +301,7 @@ object LyricsRomanizer {
 
             is LyricsDocument.Plain -> {
                 val lines = doc.text.lines()
-                val docHasJapaneseKana = lines.any { looksJapanese(it) }
+                val docHasJapaneseKana = lines.any { looksJapanese(normalizeJapaneseWidth(it)) }
                 val romanizedLines =
                     lines.map { line ->
                         val res = romanize(line, batchProvider, assumeJapanese = docHasJapaneseKana)
@@ -316,9 +343,10 @@ object LyricsRomanizer {
         tokenizerProvider: () -> Tokenizer,
         assumeJapanese: Boolean,
     ): RomanizationResult {
-        if (input.isEmpty() || isPureBasicLatin(input)) {
+        val normalized = normalizeJapaneseWidth(input)
+        if (normalized.isEmpty() || isPureBasicLatin(normalized)) {
             return RomanizationResult(
-                text = input,
+                text = normalized,
                 script = LyricScript.NONE,
                 convertedChars = 0,
                 unsupportedKanjiChars = 0,
@@ -326,23 +354,23 @@ object LyricsRomanizer {
             )
         }
 
-        val hasKorean = isKorean(input)
-        val hasJapanese = looksJapanese(input) || (assumeJapanese && input.any(::isHanIdeograph))
-        val hasCyrillic = input.any { it in CYRILLIC_MAP || Character.UnicodeScript.of(it.code) == Character.UnicodeScript.CYRILLIC }
-        val hasHindi = input.any { it.isLetter() && Character.UnicodeScript.of(it.code) == Character.UnicodeScript.DEVANAGARI }
-        val hasHanOnly = !hasJapanese && !hasKorean && input.any(::isHanIdeograph)
-        val hasOtherNonLatin = input.any { it.isLetter() && Character.UnicodeScript.of(it.code) !in EXCLUDED_OTHER_SCRIPTS }
+        val hasKorean = isKorean(normalized)
+        val hasJapanese = looksJapanese(normalized) || (assumeJapanese && normalized.any(::isHanIdeograph))
+        val hasCyrillic = normalized.any { it in CYRILLIC_MAP || Character.UnicodeScript.of(it.code) == Character.UnicodeScript.CYRILLIC }
+        val hasHindi = normalized.any { it.isLetter() && Character.UnicodeScript.of(it.code) == Character.UnicodeScript.DEVANAGARI }
+        val hasHanOnly = !hasJapanese && !hasKorean && normalized.any(::isHanIdeograph)
+        val hasOtherNonLatin = normalized.any { it.isLetter() && Character.UnicodeScript.of(it.code) !in EXCLUDED_OTHER_SCRIPTS }
 
         return when {
-            hasJapanese -> romanizeJapaneseWithKuromoji(input, tokenizerProvider)
-            hasKorean -> romanizeKoreanArchiveTune(input)
-            hasCyrillic -> romanizeCyrillic(input)
-            hasHindi -> romanizeWithIcu(input, LyricScript.DEVANAGARI)
-            hasHanOnly -> romanizeChineseFallbackOrKuromoji(input, tokenizerProvider)
-            hasOtherNonLatin -> romanizeWithIcu(input, LyricScript.OTHER)
+            hasJapanese -> romanizeJapaneseWithKuromoji(normalized, tokenizerProvider)
+            hasKorean -> romanizeKoreanArchiveTune(normalized)
+            hasCyrillic -> romanizeCyrillic(normalized)
+            hasHindi -> romanizeWithIcu(normalized, LyricScript.DEVANAGARI)
+            hasHanOnly -> romanizeHanWithoutKana(normalized)
+            hasOtherNonLatin -> romanizeWithIcu(normalized, LyricScript.OTHER)
             else ->
                 RomanizationResult(
-                    text = input,
+                    text = normalized,
                     script = LyricScript.NONE,
                     convertedChars = 0,
                     unsupportedKanjiChars = 0,
@@ -356,6 +384,10 @@ object LyricsRomanizer {
         val converted: Int,
         val unsupportedKanji: Int,
         val sawKorean: Boolean,
+        // Romaji mora pieces produced from the token's kana reading; null for segments that are
+        // not Japanese kana-derived (Korean, unsupported passthrough) which keep proportional
+        // character splitting.
+        val morae: List<String>? = null,
     )
 
     private fun resolveJapaneseTokenSegment(
@@ -379,21 +411,11 @@ object LyricsRomanizer {
                     token.partOfSpeechLevel1 == "助詞" && reading == "ヲ" -> "オ"
                     else -> reading
                 }
-            return TokenRomanizedSegment(
-                text = romanizeKanaSegment(effectiveKana, nextReading),
-                converted = surface.count { !it.isWhitespace() },
-                unsupportedKanji = 0,
-                sawKorean = false,
-            )
+            return kanaSegmentResult(effectiveKana, nextReading, surface)
         }
         if (surface.any(::isKana)) {
             val normalizedKana = hiraganaToKatakana(surface)
-            return TokenRomanizedSegment(
-                text = romanizeKanaSegment(normalizedKana, nextReading),
-                converted = surface.count { !it.isWhitespace() },
-                unsupportedKanji = 0,
-                sawKorean = false,
-            )
+            return kanaSegmentResult(normalizedKana, nextReading, surface)
         }
         if (isKorean(surface)) {
             val kr = romanizeKoreanArchiveTune(surface)
@@ -403,6 +425,14 @@ object LyricsRomanizer {
                 unsupportedKanji = 0,
                 sawKorean = true,
             )
+        }
+        if (surface.all(::isNumeralKanji)) {
+            // Kanji numerals may lack a dictionary reading; compose one from a fixed table of
+            // standard Japanese number readings instead of leaving them unsupported.
+            val numeralKana = kanjiNumeralReadingKatakana(surface)
+            if (numeralKana != null) {
+                return kanaSegmentResult(numeralKana, nextReading, surface)
+            }
         }
         val unsupportedCount = surface.count(::isHanIdeograph)
         if (unsupportedCount > 0) {
@@ -427,7 +457,10 @@ object LyricsRomanizer {
         assumeJapanese: Boolean,
     ): List<SyncedLyricWord> {
         if (words.isEmpty()) return words
-        val concatText = buildString { words.forEach { append(it.text) } }
+        // Width-normalize per word so karaoke offsets stay in sync with the normalized
+        // concatenation that Kuromoji tokenizes (half-width kana collapse e.g. ｶﾞ → ガ).
+        val normalizedTexts = words.map { normalizeJapaneseWidth(it.text) }
+        val concatText = buildString { normalizedTexts.forEach { append(it) } }
         if (concatText.isEmpty() || isPureBasicLatin(concatText)) return words
 
         val wordStarts = IntArray(words.size)
@@ -435,7 +468,7 @@ object LyricsRomanizer {
         var cursor = 0
         for (i in words.indices) {
             wordStarts[i] = cursor
-            cursor += words[i].text.length
+            cursor += normalizedTexts[i].length
             wordEnds[i] = cursor
         }
 
@@ -514,11 +547,17 @@ object LyricsRomanizer {
                         for (wIdx in firstOverlap..lastOverlap) {
                             val overlap = (minOf(wordEnds[wIdx], tokEnd) - maxOf(wordStarts[wIdx], tokStart)).coerceAtLeast(0)
                             consumedChars += overlap
-                            val outEnd =
+                            val proportionalEnd =
                                 if (wIdx == lastOverlap) {
                                     trimmed.length
                                 } else {
                                     ((trimmed.length.toFloat() * consumedChars) / totalOverlap).roundToInt().coerceIn(outStart, trimmed.length)
+                                }
+                            val outEnd =
+                                if (wIdx == lastOverlap) {
+                                    trimmed.length
+                                } else {
+                                    snapToMoraBoundary(seg.morae, proportionalEnd, outStart, trimmed.length)
                                 }
                             if (outEnd > outStart) {
                                 builders[wIdx].append(trimmed, outStart, outEnd)
@@ -610,6 +649,33 @@ object LyricsRomanizer {
                 }
             w.copy(romanizedText = wRoman)
         }
+    }
+
+    /**
+     * Snaps a proportional romaji cut position to the nearest mora boundary of the token's
+     * romaji pieces so karaoke highlights never cut mid-syllable. Non-Japanese segments (no
+     * pieces) keep the proportional character split.
+     */
+    private fun snapToMoraBoundary(
+        morae: List<String>?,
+        proportionalEnd: Int,
+        minBound: Int,
+        maxBound: Int,
+    ): Int {
+        if (morae == null || morae.size < 2) return proportionalEnd
+        var offset = 0
+        var best = -1
+        var bestDist = Int.MAX_VALUE
+        for (piece in morae) {
+            offset += piece.length
+            if (offset <= minBound || offset >= maxBound) continue
+            val dist = abs(offset - proportionalEnd)
+            if (dist < bestDist) {
+                bestDist = dist
+                best = offset
+            }
+        }
+        return if (best >= 0) best else proportionalEnd
     }
 
     private fun romanizeJapaneseWithKuromoji(
@@ -769,13 +835,18 @@ object LyricsRomanizer {
         )
     }
 
-    private fun romanizeChineseFallbackOrKuromoji(
-        input: String,
-        tokenizerProvider: () -> Tokenizer,
-    ): RomanizationResult {
-        val icuResult = romanizeWithIcu(input, LyricScript.CHINESE)
-        if (icuResult.hasRomanization) return icuResult
-        return romanizeJapaneseWithKuromoji(input, tokenizerProvider)
+    private fun romanizeHanWithoutKana(input: String): RomanizationResult {
+        // Han-only text with no kana context anywhere is treated as Chinese. The romanizer does
+        // not fabricate Mandarin pinyin offline (ICU `Any-Latin` would on Android, and Kuromoji
+        // would fabricate Japanese readings on JVM), so the text is left unconverted and
+        // `attachRomanization` keeps `romanizedText` null / `hasRomanizableLines` false.
+        return RomanizationResult(
+            text = input,
+            script = LyricScript.CHINESE,
+            convertedChars = 0,
+            unsupportedKanjiChars = 0,
+            totalCjkChars = input.count(::isHanIdeograph),
+        )
     }
 
     private fun romanizeWithIcu(
@@ -809,12 +880,17 @@ object LyricsRomanizer {
         return runCatching { method.invoke(instance, input) as? String }.getOrNull()
     }
 
-    private fun romanizeKanaSegment(
+    /**
+     * Romanizes a katakana segment while returning each consumed kana chunk as its own romaji
+     * mora piece. Joining the pieces yields exactly the same text as the old whole-segment
+     * romanization; the pieces exist so karaoke word splits can land on mora boundaries.
+     */
+    private fun romanizeKanaSegmentPieces(
         rawKana: String,
         nextKatakana: String?,
-    ): String {
+    ): List<String> {
         val katakana = hiraganaToKatakana(rawKana)
-        val sb = StringBuilder(katakana.length * 2)
+        val pieces = mutableListOf<String>()
         var i = 0
         val n = katakana.length
         while (i < n) {
@@ -823,7 +899,7 @@ object LyricsRomanizer {
                 val twoCharCandidate = katakana.substring(i, i + 2)
                 val mappedTwoChar = KANA_ROMAJI_MAP[twoCharCandidate]
                 if (mappedTwoChar != null) {
-                    sb.append(mappedTwoChar)
+                    pieces.add(mappedTwoChar)
                     i += 2
                     consumed = true
                 }
@@ -842,18 +918,19 @@ object LyricsRomanizer {
                             nextRomaji.isNotEmpty() && nextRomaji[0] !in setOf('a', 'e', 'i', 'o', 'u') -> nextRomaji[0]
                             else -> null
                         }
-                    if (doubler != null) {
-                        sb.append(doubler)
-                    }
+                    pieces.add(doubler?.toString() ?: "")
+                } else {
+                    pieces.add("")
                 }
                 i += 1
                 consumed = true
             }
 
             if (!consumed && katakana[i] == 'ー') {
-                val prev = sb.lastOrNull()
+                // The chōonpu extends the previous mora's vowel, so it stays in the last piece.
+                val prev = pieces.lastOrNull()?.lastOrNull()
                 if (prev != null && prev in setOf('a', 'e', 'i', 'o', 'u')) {
-                    sb.append(prev)
+                    pieces[pieces.lastIndex] = pieces.last() + prev
                 }
                 i += 1
                 consumed = true
@@ -863,9 +940,9 @@ object LyricsRomanizer {
                 val nextChar = katakana.getOrNull(i + 1)
                 val nextRomaji = nextChar?.let { KANA_ROMAJI_MAP[it.toString()] }
                 if (!nextRomaji.isNullOrEmpty() && nextRomaji[0] in setOf('a', 'e', 'i', 'o', 'u', 'y')) {
-                    sb.append("n'")
+                    pieces.add("n'")
                 } else {
-                    sb.append('n')
+                    pieces.add("n")
                 }
                 i += 1
                 consumed = true
@@ -873,11 +950,26 @@ object LyricsRomanizer {
 
             if (!consumed) {
                 val oneCharCandidate = katakana[i].toString()
-                sb.append(KANA_ROMAJI_MAP[oneCharCandidate] ?: oneCharCandidate)
+                pieces.add(KANA_ROMAJI_MAP[oneCharCandidate] ?: oneCharCandidate)
                 i += 1
             }
         }
-        return sb.toString().lowercase(Locale.ROOT)
+        return pieces
+    }
+
+    private fun kanaSegmentResult(
+        rawKana: String,
+        nextKatakana: String?,
+        surface: String,
+    ): TokenRomanizedSegment {
+        val pieces = romanizeKanaSegmentPieces(rawKana, nextKatakana)
+        return TokenRomanizedSegment(
+            text = pieces.joinToString("").lowercase(Locale.ROOT),
+            converted = surface.count { !it.isWhitespace() },
+            unsupportedKanji = 0,
+            sawKorean = false,
+            morae = pieces,
+        )
     }
 
     private fun hiraganaToKatakana(text: String): String {
@@ -891,6 +983,172 @@ object LyricsRomanizer {
         }
         return sb.toString()
     }
+
+    /**
+     * Normalizes width-variant characters that would otherwise break script routing or produce
+     * inconsistent romaji:
+     * - half-width katakana (U+FF66..U+FF9D) → full-width katakana, merging the half-width
+     *   voicing marks ﾞ (U+FF9E) / ﾟ (U+FF9F) into their base kana (ｶﾞ → ガ, ﾊﾟ → パ);
+     * - full-width Latin letters and digits → ASCII (ＡＢＣ → ABC).
+     * Text without any affected characters is returned untouched.
+     */
+    private fun normalizeJapaneseWidth(text: String): String {
+        val needsNormalization = text.any { ch ->
+            val code = ch.code
+            code in 0xFF66..0xFF9F ||
+                code in 0xFF10..0xFF19 ||
+                code in 0xFF21..0xFF3A ||
+                code in 0xFF41..0xFF5A
+        }
+        if (!needsNormalization) return text
+
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            when {
+                ch.code in 0xFF66..0xFF9D -> {
+                    val mapped = halfWidthKanaToFullWidth(ch)
+                    if (mapped != null) sb.append(mapped)
+                }
+                ch.code == 0xFF9E -> mergeVoicingMark(sb, DAKUTEN_MERGE_MAP)
+                ch.code == 0xFF9F -> mergeVoicingMark(sb, HANDAKUTEN_MERGE_MAP)
+                ch.code in 0xFF21..0xFF3A -> sb.append(('A' + (ch.code - 0xFF21)))
+                ch.code in 0xFF41..0xFF5A -> sb.append(('a' + (ch.code - 0xFF41)))
+                ch.code in 0xFF10..0xFF19 -> sb.append(('0' + (ch.code - 0xFF10)))
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun halfWidthKanaToFullWidth(ch: Char): Char? =
+        when (ch.code) {
+            0xFF66 -> 'ヲ'
+            in 0xFF67..0xFF6B -> "ァィゥェォ"[ch.code - 0xFF67]
+            in 0xFF6C..0xFF6E -> "ャュョ"[ch.code - 0xFF6C]
+            0xFF6F -> 'ッ'
+            0xFF70 -> 'ー'
+            in 0xFF71..0xFF9B -> HALF_WIDTH_KANA_BASE[ch.code - 0xFF71]
+            0xFF9C -> 'ワ'
+            0xFF9D -> 'ン'
+            else -> null
+        }
+
+    private fun mergeVoicingMark(
+        sb: StringBuilder,
+        mergeMap: Map<Char, Char>,
+    ) {
+        if (sb.isEmpty()) return
+        val base = sb.last()
+        val voiced = mergeMap[base] ?: return
+        sb.setLength(sb.length - 1)
+        sb.append(voiced)
+    }
+
+    /**
+     * Composes a katakana reading for a surface made only of numeral kanji
+     * (一二三四五六七八九十百千万) using standard Japanese number readings with their fixed
+     * sandhi rules (三百 → サンビャク, 六百 → ロッピャク, 八百 → ハッピャク, 三千 → サンゼン,
+     * 八千 → ハッセン). Ambiguous or out-of-order patterns return null so the
+     * "no fabricated readings" rule is preserved.
+     */
+    internal fun kanjiNumeralReadingKatakana(surface: String): String? {
+        if (surface.isEmpty() || !surface.all(::isNumeralKanji)) return null
+        val manIndex = surface.indexOf('万')
+        if (surface.indexOf('万', manIndex + 1) >= 0) return null
+        return if (manIndex < 0) {
+            kanjiNumberKatakana(surface, allowEmpty = false)
+        } else {
+            val headKana = kanjiNumberKatakana(surface.substring(0, manIndex), allowEmpty = true) ?: return null
+            val tailKana = kanjiNumberKatakana(surface.substring(manIndex + 1), allowEmpty = false) ?: return null
+            // A bare 万 reads マン; 一万 keeps its イチ prefix (イチマン).
+            if (headKana.isEmpty()) "マン$tailKana" else "${headKana}マン$tailKana"
+        }
+    }
+
+    private fun kanjiNumberKatakana(
+        s: String,
+        allowEmpty: Boolean,
+    ): String? {
+        var index = 0
+        val sb = StringBuilder()
+        var any = false
+        var lastRank = Int.MAX_VALUE
+        val usedUnits = HashSet<Char>()
+        while (index < s.length) {
+            val ch = s[index]
+            val digit = NUMERAL_DIGIT_VALUE[ch]
+            val next = s.getOrNull(index + 1)
+            when {
+                digit != null && next != null && NUMERAL_UNIT_RANK.containsKey(next) -> {
+                    val rank = NUMERAL_UNIT_RANK[next]!!
+                    if (rank >= lastRank || !usedUnits.add(next)) return null
+                    sb.append(numeralUnitKana(next, digit) ?: return null)
+                    lastRank = rank
+                    index += 2
+                    any = true
+                }
+                digit != null -> {
+                    if (lastRank <= 0) return null
+                    sb.append(NUMERAL_DIGIT_KANA[digit] ?: return null)
+                    lastRank = 0
+                    index += 1
+                    any = true
+                }
+                NUMERAL_UNIT_RANK.containsKey(ch) -> {
+                    val rank = NUMERAL_UNIT_RANK[ch]!!
+                    if (rank >= lastRank || !usedUnits.add(ch)) return null
+                    sb.append(numeralUnitKana(ch, null) ?: return null)
+                    lastRank = rank
+                    index += 1
+                    any = true
+                }
+                else -> return null
+            }
+        }
+        return if (any || allowEmpty) sb.toString() else null
+    }
+
+    private fun numeralUnitKana(
+        unit: Char,
+        digit: Int?,
+    ): String? =
+        when (unit) {
+            '千' ->
+                when (digit) {
+                    null -> "セン"
+                    2 -> "ニセン"
+                    3 -> "サンゼン"
+                    4 -> "ヨンセン"
+                    5 -> "ゴセン"
+                    6 -> "ロクセン"
+                    7 -> "ナナセン"
+                    8 -> "ハッセン"
+                    9 -> "キュウセン"
+                    else -> null // 一千 is ambiguous; leave unsupported
+                }
+            '百' ->
+                when (digit) {
+                    null -> "ヒャク"
+                    2 -> "ニヒャク"
+                    3 -> "サンビャク"
+                    4 -> "ヨンヒャク"
+                    5 -> "ゴヒャク"
+                    6 -> "ロッピャク"
+                    7 -> "ナナヒャク"
+                    8 -> "ハッピャク"
+                    9 -> "キュウヒャク"
+                    else -> null
+                }
+            '十' ->
+                when (digit) {
+                    null -> "ジュウ"
+                    1 -> null // 一十 is ambiguous; leave unsupported
+                    else -> NUMERAL_DIGIT_KANA[digit]?.plus("ジュウ")
+                }
+            else -> null
+        }
+
+    private fun isNumeralKanji(ch: Char): Boolean = ch in NUMERAL_KANJI
 
     private fun looksJapanese(text: String): Boolean =
         text.any { isKana(it) || it == '々' || it == '〆' || it == 'ヶ' }
@@ -906,7 +1164,7 @@ object LyricsRomanizer {
 
     private fun isHangulSyllable(ch: Char): Boolean = ch.code in HANGUL_BASE..0xD7A3
 
-    private fun isKana(ch: Char): Boolean = ch.code in 0x3040..0x30FF
+    private fun isKana(ch: Char): Boolean = ch.code in 0x3040..0x30FF || ch.code in 0xFF66..0xFF9D
 
     private fun isHanIdeograph(ch: Char): Boolean = ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF
 
